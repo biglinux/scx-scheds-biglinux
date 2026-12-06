@@ -1,3 +1,29 @@
+# scx_loader starts the scheduler its configuration names at boot (scx_cosmos,
+# from /usr/share/scx_loader/config.toml unless /etc overrides it) and lets the
+# desktop switch schedulers over D-Bus. scx.service, which Manjaro's scx-scheds
+# and versions before 1.1.5-4 used, cannot attach a scheduler beside it, so it
+# gives way, unless /etc/default/scx holds an administrator's own choice.
+start_scx_loader() {
+    if grep -qv -e '^[[:space:]]*#' -e '^[[:space:]]*$' -e '^SCX_SCHEDULER=scx_cosmos$' /etc/default/scx 2>/dev/null &&
+        systemctl is-enabled --quiet scx.service 2>/dev/null; then
+        echo "scx-scheds-biglinux: scx.service keeps the scheduler set in /etc/default/scx; scx_loader was not enabled"
+        return 0
+    fi
+    systemctl stop scx.service 2>/dev/null
+    systemctl disable scx.service 2>/dev/null
+    systemctl enable scx_loader.service
+    # Restarted, not started: a loader D-Bus activated earlier runs the old
+    # binary and configuration. Its bus policy may have arrived in this
+    # transaction, before the hook that reloads the bus. A kernel without
+    # sched_ext (another kernel booted) only gets the service enabled.
+    if [ -d /sys/kernel/sched_ext ]; then
+        busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null
+        if ! systemctl restart scx_loader.service; then
+            echo "scx-scheds-biglinux: scx_loader did not start; see journalctl -u scx_loader"
+        fi
+    fi
+}
+
 # A running scheduler keeps the binary it was started from: restart it so the
 # patched one runs without a reboot. scx_loader restarts the one it last
 # started, in the same mode, so a switch made from the desktop survives; it is
@@ -21,9 +47,32 @@ post_install() {
         mv "$config" "$config.pacnew"
         mv "$config.pacsave" "$config"
     fi
-    restart_schedulers
+    start_scx_loader
+}
+
+# auto-rules-io's testing versions wrote this file before the vendor config
+# named scx_cosmos; left unedited, it would hide later vendor changes.
+remove_auto_rules_io_config() {
+    local config=/etc/scx_loader.toml
+    local written
+    written=$(printf '%s\n' \
+        '# Scheduler scx_loader starts at boot; remove the line and restart' \
+        '# scx_loader.service to keep the kernel'"'"'s own.' \
+        'default_sched = "scx_cosmos"')
+    if [ -f "$config" ] && [ "$(<"$config")" = "$written" ]; then
+        rm -f "$config"
+    fi
 }
 
 post_upgrade() {
-    restart_schedulers
+    if [ "$(vercmp "$2" 1.1.5-4)" -lt 0 ]; then
+        remove_auto_rules_io_config
+        start_scx_loader
+    else
+        restart_schedulers
+    fi
+}
+
+pre_remove() {
+    systemctl disable --now scx_loader.service
 }

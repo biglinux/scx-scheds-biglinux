@@ -1,30 +1,35 @@
 # Maintainer: Bruno Goncalves <bigbruno@gmail.com>
-# Based on Arch Linux's scx-scheds (Peter Jung <ptr1337@archlinux.org>)
+# Based on Arch Linux's scx-scheds and scx-tools (Peter Jung <ptr1337@archlinux.org>)
 
 pkgname=scx-scheds-biglinux
 _gitname=scx
 pkgver=1.1.5
-pkgrel=3
-pkgdesc='sched_ext schedulers and tools, with BigLinux patches to scx_cosmos'
+_loaderver=1.2.0
+pkgrel=4
+pkgdesc='BigLinux CPU scheduler: sched_ext schedulers with a patched scx_cosmos, and scx_loader running it'
 url='https://github.com/biglinux/scx-scheds-biglinux'
 arch=('x86_64')
 backup=('etc/default/scx')
 license=('GPL-2.0-only')
-depends=('bash' 'bpf' 'libgcc' 'glibc' 'jq' 'libbpf' 'libelf' 'protobuf' 'zlib')
+depends=('bash' 'bpf' 'libgcc' 'glibc' 'jq' 'libbpf' 'libelf' 'polkit' 'protobuf' 'zlib')
 makedepends=('clang' 'git' 'llvm' 'llvm-libs' 'python' 'rust')
-optdepends=('polkit: run scxcli actions as a non-root user')
-provides=("scx-scheds=${pkgver}")
-conflicts=('scx-scheds')
-replaces=('scx-scheds')
+# Both Manjaro packages are replaced, so their versions never hold this one back.
+provides=("scx-scheds=${pkgver}" "scx-tools=${_loaderver}")
+conflicts=('scx-scheds' 'scx-tools')
+replaces=('scx-scheds' 'scx-tools')
 options=(!lto)
 install=scx-scheds-biglinux.install
 source=("git+https://github.com/sched-ext/scx#tag=v${pkgver}"
+        "git+https://github.com/sched-ext/scx-loader#tag=v${_loaderver}"
+        90-biglinux-scheduler.conf
         0001-scx_cosmos-Raise-the-perf-level-of-tasks-that-keep-r.patch
         0002-scx_cosmos-Fix-SMT-contention-check-on-CPUs-without-.patch
         0003-scx_cosmos-Kick-the-CPU-a-last-task-was-enqueued-fro.patch
         0004-scx_cosmos-Count-only-wakeups-in-ops.runnable.patch
         0005-scx_cosmos-Treat-cores-of-one-type-as-equal-capacity.patch)
 sha256sums=('dfcf40ab62bb9a5513dafad218a4d0710e135b2933af5672c7ca46f09a4ddf4f'
+            'b73886854709d9d07b788cdb8def64db4401093ca0032a658b7df32f2d009d8b'
+            '977417d262dc588688153dfd55236eac3c240eb6b09ac7e7826ce79a4e158328'
             '7d719c15475e51be86e5b35c87103cea609ce1c7e54d95f9b4a4b3b7acbb05c2'
             '09975ccd380ce830ba9c246937dfd24a1107e0d9003e16a11334eec921e0eb36'
             '6863b680efbb50b12bcd00781955b99b27aed7ff027127e0938096f778944cb9'
@@ -39,6 +44,8 @@ prepare() {
         patch -Np1 -i "$patch"
     done
 
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+    cd "$srcdir/scx-loader"
     cargo fetch --locked --target "$(rustc --print host-tuple)"
 }
 
@@ -58,6 +65,8 @@ build() {
         --exclude vmlinux_docify \
         --exclude scx_arena_selftests \
         --exclude scx_arena_libarena_selftests
+    cd "$srcdir/scx-loader"
+    cargo build --release --frozen --all-features --workspace
 }
 
 package() {
@@ -67,8 +76,6 @@ package() {
     find target/release \
         -maxdepth 1 -type f -executable ! -name '*.so' \
         -exec install -Dm755 -t "$pkgdir/usr/bin/" {} +
-    # scx-tools 1.1, still in Manjaro stable, installs its own scxtui.
-    rm "$pkgdir/usr/bin/scxtui"
 
     # Data files scxcli needs (same set as 'xtask install')
     install -Dm644 services/scx.service -t "$pkgdir/usr/lib/systemd/system/"
@@ -76,4 +83,15 @@ package() {
     install -Dm644 services/catalog.json -t "$pkgdir/usr/share/scx/"
     install -Dm644 tools/scxcli/org.sched_ext.scxcli.policy \
         -t "$pkgdir/usr/share/polkit-1/actions/"
+
+    cd "$srcdir/scx-loader"
+    install -Dm755 target/release/scx_loader target/release/scxctl -t "$pkgdir/usr/bin/"
+    # Unit, D-Bus service and policy, polkit action and the vendor config.
+    ./target/release/xtask install --destdir "$pkgdir"
+    # The vendor config names the scheduler started at boot; /etc overrides it.
+    local config="$pkgdir/usr/share/scx_loader/config.toml"
+    sed -i 's/^#default_sched = "scx_cosmos"$/default_sched = "scx_cosmos"/' "$config"
+    grep -qx 'default_sched = "scx_cosmos"' "$config"
+
+    install -Dm644 "$srcdir/90-biglinux-scheduler.conf" -t "$pkgdir/usr/lib/sysctl.d/"
 }
