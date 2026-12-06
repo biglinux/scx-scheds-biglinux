@@ -1,0 +1,535 @@
+From 9c67c2baa389a1c4b1a01bcb6e1d4f08a20b1a30 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Gon=C3=A7alves?= <bigbruno@gmail.com>
+Date: Sun, 6 Dec 2026 14:16:01 -0300
+Subject: [PATCH] scx_loader: save the boot default over D-Bus
+
+SetDefaultScheduler saves the scheduler and mode started at boot, or none,
+in /var/lib/scx_loader/default.toml, which replaces the config's default until
+ResetDefaultScheduler. Desktops can then make a choice stick without editing
+the administrator's config files.
+---
+ configs/org.scx.Loader.conf     |   8 ++
+ configs/org.scx.Loader.xml      |  39 ++++++--
+ crates/scx_loader/src/config.rs | 170 ++++++++++++++++++++++++++++++++
+ crates/scx_loader/src/dbus.rs   |  23 +++--
+ crates/scx_loader/src/main.rs   |  95 +++++++++++++++---
+ services/scx_loader.service     |   1 +
+ 6 files changed, 312 insertions(+), 24 deletions(-)
+
+diff --git a/configs/org.scx.Loader.conf b/configs/org.scx.Loader.conf
+index d5cb06f..c3d0619 100644
+--- a/configs/org.scx.Loader.conf
++++ b/configs/org.scx.Loader.conf
+@@ -59,6 +59,14 @@
+                send_interface="org.scx.Loader"
+                send_member="RestoreDefault"/>
+ 
++        <allow send_destination="org.scx.Loader"
++               send_interface="org.scx.Loader"
++               send_member="SetDefaultScheduler"/>
++
++        <allow send_destination="org.scx.Loader"
++               send_interface="org.scx.Loader"
++               send_member="ResetDefaultScheduler"/>
++
+         <allow send_destination="org.scx.Loader"
+                send_interface="org.scx.Loader"
+                send_member="SchedulerModes"/>
+diff --git a/configs/org.scx.Loader.xml b/configs/org.scx.Loader.xml
+index cf2807d..9d79d8e 100644
+--- a/configs/org.scx.Loader.xml
++++ b/configs/org.scx.Loader.xml
+@@ -51,9 +51,9 @@
+     <!--
+         DefaultScheduler:
+ 
+-        The name of the default scheduler configured in the config file.
+-        If no default scheduler is configured, this property will be set
+-        to "unknown".
++        The name of the scheduler started at boot: the one saved with
++        SetDefaultScheduler, or else the one configured in the config file.
++        If there is none, this property will be set to "unknown".
+     -->
+     <property name="DefaultScheduler" type="s" access="read"/>
+ 
+@@ -61,7 +61,8 @@
+         DefaultMode:
+         @sched_mode: 0 = Auto, 1 = Gaming, 2 = PowerSave, 3 = LowLatency, 4 = Server
+ 
+-        The default scheduler mode configured in the config file.
++        The mode the default scheduler starts in, saved with
++        SetDefaultScheduler or else configured in the config file.
+         Defaults to 0 (Auto) if not explicitly configured.
+     -->
+     <property name="DefaultMode" type="u" access="read"/>
+@@ -193,12 +194,38 @@
+     <!--
+         RestoreDefault:
+ 
+-        Switches to the default scheduler with the default mode as configured
+-        in the config file. This method will stop the currently running
++        Switches to the default scheduler with the default mode, as reported
++        by DefaultScheduler and DefaultMode. This method will stop the currently running
+         scheduler (if any) and then start the default scheduler.
+         Returns an error if no default scheduler is configured.
+     -->
+     <method name="RestoreDefault">
+     </method>
++
++    <!--
++        SetDefaultScheduler:
++        @scx_name: Name of the scheduler started at boot, or an empty string
++                   for none.
++        @sched_mode: Mode it starts in.
++
++        Saves the scheduler and mode started at boot in
++        /var/lib/scx_loader/default.toml, which replaces the config file's
++        default_sched and default_mode until ResetDefaultScheduler. The running
++        scheduler is left as it is. DefaultScheduler and DefaultMode report
++        the new default at once.
++    -->
++    <method name="SetDefaultScheduler">
++      <arg name="scx_name" type="s" direction="in"/>
++      <arg name="sched_mode" type="u" direction="in"/>
++    </method>
++
++    <!--
++        ResetDefaultScheduler:
++
++        Forgets the default saved with SetDefaultScheduler, so the config
++        file's default applies from the next boot.
++    -->
++    <method name="ResetDefaultScheduler">
++    </method>
+   </interface>
+ </node>
+diff --git a/crates/scx_loader/src/config.rs b/crates/scx_loader/src/config.rs
+index 1a87991..a726caf 100644
+--- a/crates/scx_loader/src/config.rs
++++ b/crates/scx_loader/src/config.rs
+@@ -7,6 +7,7 @@
+ 
+ use std::collections::HashMap;
+ use std::fs;
++use std::io;
+ use std::path::Path;
+ 
+ use anyhow::Result;
+@@ -82,6 +83,96 @@ impl SchedKey for SchedName {
+     }
+ }
+ 
++/// Where `SetDefaultScheduler` keeps the boot default, apart from the config
++/// files, which stay the administrator's.
++pub const SAVED_DEFAULT_PATH: &str = "/var/lib/scx_loader/default.toml";
++
++/// A boot default saved over D-Bus. While saved, it replaces the config's
++/// `default_sched` and `default_mode`; no `default_sched` means no scheduler.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[non_exhaustive]
++pub struct SavedDefault {
++    pub default_sched: Option<SchedName>,
++    pub default_mode: SchedMode,
++}
++
++impl SavedDefault {
++    #[must_use]
++    pub fn new(default_sched: Option<SchedName>, default_mode: SchedMode) -> Self {
++        Self {
++            default_sched,
++            default_mode,
++        }
++    }
++}
++
++/// The scheduler and mode started at boot: the saved default if there is
++/// one, otherwise the config's.
++#[must_use]
++pub fn boot_default(
++    config: &Config,
++    saved: Option<&SavedDefault>,
++) -> (Option<SchedName>, SchedMode) {
++    match saved {
++        Some(saved) => (saved.default_sched.clone(), saved.default_mode),
++        None => (
++            config.default_sched.clone(),
++            config.default_mode.unwrap_or(SchedMode::Auto),
++        ),
++    }
++}
++
++/// Reads the boot default saved at `path`; `None` when none was saved.
++///
++/// # Errors
++///
++/// Returns an error if the file exists but cannot be read, is not valid TOML,
++/// or names a scheduler the config does not know.
++pub fn read_saved_default(path: &Path, config: &Config) -> Result<Option<SavedDefault>> {
++    let content = match fs::read_to_string(path) {
++        Ok(content) => content,
++        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
++        Err(err) => return Err(err.into()),
++    };
++    let saved: SavedDefault = toml::from_str(&content)?;
++    if let Some(name) = &saved.default_sched
++        && !is_known_sched(config, name)
++    {
++        anyhow::bail!("{} is not a known scheduler", name.as_str());
++    }
++    Ok(Some(saved))
++}
++
++/// Saves the boot default at `path`, replacing the file atomically. The
++/// directory is created when missing: the unit's `StateDirectory=` only
++/// creates it once systemd has loaded that unit definition.
++///
++/// # Errors
++///
++/// Returns an error if the directory or file cannot be written or the file
++/// renamed into place.
++pub fn write_saved_default(path: &Path, saved: &SavedDefault) -> Result<()> {
++    if let Some(dir) = path.parent() {
++        fs::create_dir_all(dir)?;
++    }
++    let tmp = path.with_added_extension("tmp");
++    fs::write(&tmp, toml::to_string(saved)?)?;
++    fs::rename(&tmp, path)?;
++    Ok(())
++}
++
++/// Forgets the saved boot default, so the config's applies again.
++///
++/// # Errors
++///
++/// Returns an error if the file exists but cannot be removed.
++pub fn remove_saved_default(path: &Path) -> Result<()> {
++    match fs::remove_file(path) {
++        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
++        _ => Ok(()),
++    }
++}
++
+ /// Initialize config from first found config path, overwise fallback to default config
+ ///
+ /// # Errors
+@@ -501,6 +592,85 @@ mod tests {
+     /// read/edit as real TOML and doesn't bloat the test function.
+     const DEFAULT_CONFIG_TOML: &str = include_str!("../default_config.toml");
+ 
++    /// A scratch directory of its own per test, removed when dropped.
++    struct ScratchDir(std::path::PathBuf);
++
++    impl ScratchDir {
++        fn new(test: &str) -> Self {
++            let dir =
++                std::env::temp_dir().join(format!("scx_loader-{}-{test}", std::process::id()));
++            fs::create_dir_all(&dir).unwrap();
++            Self(dir)
++        }
++    }
++
++    impl Drop for ScratchDir {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
++
++    #[test]
++    fn saved_default_round_trip() {
++        let config = get_default_config();
++        let dir = ScratchDir::new("round_trip");
++        // The state directory does not exist yet, as after an upgrade before
++        // systemd reloads the unit.
++        let path = dir.0.join("state/default.toml");
++        assert_eq!(read_saved_default(&path, &config).unwrap(), None);
++
++        let lavd = SavedDefault::new(
++            Some(SchedName::Builtin(SupportedSched::Lavd)),
++            SchedMode::Gaming,
++        );
++        write_saved_default(&path, &lavd).unwrap();
++        assert_eq!(read_saved_default(&path, &config).unwrap(), Some(lavd));
++
++        // No scheduler at boot is saved as a file without default_sched.
++        let none = SavedDefault::new(None, SchedMode::Auto);
++        write_saved_default(&path, &none).unwrap();
++        assert_eq!(
++            fs::read_to_string(&path).unwrap(),
++            "default_mode = \"Auto\"\n"
++        );
++        assert_eq!(read_saved_default(&path, &config).unwrap(), Some(none));
++
++        remove_saved_default(&path).unwrap();
++        remove_saved_default(&path).unwrap();
++        assert_eq!(read_saved_default(&path, &config).unwrap(), None);
++    }
++
++    #[test]
++    fn saved_default_refuses_unknown() {
++        let config = get_default_config();
++        let dir = ScratchDir::new("refuses_unknown");
++        let path = dir.0.join("default.toml");
++        for content in [
++            "default_sched = \"scx_missing\"\ndefault_mode = \"Auto\"\n",
++            "default_sched = \"scx_lavd\"\n",
++            "{",
++        ] {
++            fs::write(&path, content).unwrap();
++            assert!(read_saved_default(&path, &config).is_err(), "{content:?}");
++        }
++    }
++
++    #[test]
++    fn saved_default_wins_at_boot() {
++        let mut config = get_default_config();
++        config.default_sched = Some(SchedName::Builtin(SupportedSched::Cosmos));
++        let cosmos = (
++            Some(SchedName::Builtin(SupportedSched::Cosmos)),
++            SchedMode::Auto,
++        );
++        assert_eq!(boot_default(&config, None), cosmos);
++        let none = SavedDefault::new(None, SchedMode::PowerSave);
++        assert_eq!(
++            boot_default(&config, Some(&none)),
++            (None, SchedMode::PowerSave)
++        );
++    }
++
+     fn custom(name: &str) -> SchedName {
+         name.parse().unwrap()
+     }
+diff --git a/crates/scx_loader/src/dbus.rs b/crates/scx_loader/src/dbus.rs
+index e7e221d..9980da3 100644
+--- a/crates/scx_loader/src/dbus.rs
++++ b/crates/scx_loader/src/dbus.rs
+@@ -80,8 +80,8 @@ pub trait LoaderClient {
+     /// it with the same scheduler and arguments/mode that were used originally.
+     fn restart_scheduler(&self) -> zbus::Result<()>;
+ 
+-    /// Restores the default scheduler with the default mode as configured
+-    /// in the config file. This method will stop the currently running
++    /// Restores the default scheduler with the default mode, as reported by
++    /// `DefaultScheduler` and `DefaultMode`. This method will stop the currently running
+     /// scheduler (if any) and then start the default scheduler.
+     /// Returns an error if no default scheduler is configured.
+     fn restore_default(&self) -> zbus::Result<()>;
+@@ -110,17 +110,26 @@ pub trait LoaderClient {
+     #[zbus(property)]
+     fn supported_schedulers(&self) -> zbus::Result<Vec<String>>;
+ 
+-    /// The name of the default scheduler configured in the config file.
+-    /// If no default scheduler is configured, this property will be set
+-    /// to "unknown".
++    /// The name of the scheduler started at boot: the one saved with
++    /// `SetDefaultScheduler`, or else the one in the config file. If there is
++    /// none, this property will be set to "unknown".
+     #[zbus(property)]
+     fn default_scheduler(&self) -> zbus::Result<String>;
+ 
+-    /// The default scheduler mode configured in the config file.
+-    /// Defaults to 0 (Auto) if not explicitly configured.
++    /// The mode the default scheduler starts in, saved with
++    /// `SetDefaultScheduler` or else from the config file. Defaults to 0
++    /// (Auto) if not explicitly configured.
+     #[zbus(property)]
+     fn default_mode(&self) -> zbus::Result<SchedMode>;
+ 
++    /// Saves the scheduler and mode started at boot, or no scheduler when
++    /// `scx_name` is empty.
++    fn set_default_scheduler(&self, scx_name: &str, sched_mode: SchedMode) -> zbus::Result<()>;
++
++    /// Forgets the default saved with `set_default_scheduler`, so the config
++    /// file's applies from the next boot.
++    fn reset_default_scheduler(&self) -> zbus::Result<()>;
++
+     /// Returns the scheduler modes that are meaningfully configured for
+     /// `scx_name`, i.e. the modes that resolve to a non-empty argument list.
+     /// `Auto` is always included, since it represents the scheduler's own
+diff --git a/crates/scx_loader/src/main.rs b/crates/scx_loader/src/main.rs
+index e026c1c..51e0fbf 100644
+--- a/crates/scx_loader/src/main.rs
++++ b/crates/scx_loader/src/main.rs
+@@ -13,6 +13,7 @@ mod logger;
+ use scx_loader::dbus::LoaderClientProxy;
+ use scx_loader::{SchedMode, SchedName, SupportedSched, config};
+ 
++use std::path::Path;
+ use std::process::ExitStatus;
+ use std::process::Stdio;
+ use std::sync::Arc;
+@@ -30,6 +31,7 @@ use tokio::time::Instant;
+ use zbus::Connection;
+ use zbus::interface;
+ use zbus::message::Header;
++use zbus::object_server::SignalEmitter;
+ use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
+ 
+ #[derive(Debug, PartialEq)]
+@@ -86,14 +88,19 @@ const ROOT_ACTION_ID: &str = "org.scx.loader.manage-schedulers";
+ 
+ impl ScxLoader {
+     /// A loader with no scheduler running, sending its requests to `channel`.
+-    fn new(config: config::Config, channel: UnboundedSender<ScxMessage>) -> Self {
++    fn new(
++        config: config::Config,
++        saved_default: Option<&config::SavedDefault>,
++        channel: UnboundedSender<ScxMessage>,
++    ) -> Self {
++        let (default_sched, default_mode) = config::boot_default(&config, saved_default);
+         Self {
+             current_scx: None,
+             current_mode: SchedMode::Auto,
+             current_args: None,
+             channel,
+-            default_sched: config.default_sched.clone(),
+-            default_mode: config.default_mode.unwrap_or(SchedMode::Auto),
++            default_sched,
++            default_mode,
+             config,
+         }
+     }
+@@ -169,7 +176,8 @@ impl ScxLoader {
+             .collect()
+     }
+ 
+-    /// Get the default scheduler configured in config file, returns "unknown" if not set
++    /// Get the scheduler started at boot (saved with `SetDefaultScheduler`, or
++    /// else from the config file); "unknown" when none is
+     #[zbus(property)]
+     fn default_scheduler(&self) -> String {
+         if let Some(default_scx) = &self.default_sched {
+@@ -179,7 +187,7 @@ impl ScxLoader {
+         }
+     }
+ 
+-    /// Get the default scheduler mode configured in config file
++    /// Get the mode the default scheduler starts in
+     #[zbus(property)]
+     fn default_mode(&self) -> SchedMode {
+         self.default_mode
+@@ -332,7 +340,7 @@ impl ScxLoader {
+         }
+     }
+ 
+-    /// Restore the default scheduler configured in config file
++    /// Restore the default scheduler and mode
+     async fn restore_default(
+         &mut self,
+         #[zbus(connection)] conn: &Connection,
+@@ -362,6 +370,57 @@ impl ScxLoader {
+             ))
+         }
+     }
++
++    /// Save the scheduler and mode started at boot, or no scheduler when
++    /// `scx_name` is empty. The running scheduler is left as it is.
++    async fn set_default_scheduler(
++        &mut self,
++        #[zbus(connection)] conn: &Connection,
++        #[zbus(header)] hdr: Header<'_>,
++        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
++        scx_name: &str,
++        sched_mode: SchedMode,
++    ) -> zbus::fdo::Result<()> {
++        let default_sched = if scx_name.is_empty() {
++            None
++        } else {
++            let name: SchedName = scx_name
++                .parse()
++                .map_err(|err| zbus::fdo::Error::InvalidArgs(format!("{err:#}")))?;
++            self.check_known_sched(&name)?;
++            Some(name)
++        };
++        check_authorization_inter(conn, &hdr, ROOT_ACTION_ID).await?;
++
++        let saved = config::SavedDefault::new(default_sched.clone(), sched_mode);
++        config::write_saved_default(Path::new(config::SAVED_DEFAULT_PATH), &saved)
++            .map_err(|err| zbus::fdo::Error::Failed(format!("{err:#}")))?;
++        log::info!("saved default scheduler {default_sched:?} with mode {sched_mode:?}");
++        self.default_sched = default_sched;
++        self.default_mode = sched_mode;
++        self.default_scheduler_changed(&emitter).await?;
++        self.default_mode_changed(&emitter).await?;
++        Ok(())
++    }
++
++    /// Forget the default saved with `SetDefaultScheduler`, so the config's
++    /// applies from the next boot.
++    async fn reset_default_scheduler(
++        &mut self,
++        #[zbus(connection)] conn: &Connection,
++        #[zbus(header)] hdr: Header<'_>,
++        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
++    ) -> zbus::fdo::Result<()> {
++        check_authorization_inter(conn, &hdr, ROOT_ACTION_ID).await?;
++
++        config::remove_saved_default(Path::new(config::SAVED_DEFAULT_PATH))
++            .map_err(|err| zbus::fdo::Error::Failed(format!("{err:#}")))?;
++        (self.default_sched, self.default_mode) = config::boot_default(&self.config, None);
++        log::info!("default scheduler reset to the config's");
++        self.default_scheduler_changed(&emitter).await?;
++        self.default_mode_changed(&emitter).await?;
++        Ok(())
++    }
+ }
+ 
+ // Monitors CPU utilization and enables scx_lavd when utilization of any CPUs is > 90%
+@@ -461,24 +520,38 @@ async fn main() -> Result<()> {
+     })
+     .context("Error setting Ctrl-C handler")?;
+ 
++    // A default saved over D-Bus replaces the config's; one that no longer
++    // reads is ignored, as if none were saved.
++    let saved_default =
++        match config::read_saved_default(Path::new(config::SAVED_DEFAULT_PATH), &config) {
++            Ok(Some(saved)) => {
++                log::info!("Using the default saved in {}", config::SAVED_DEFAULT_PATH);
++                Some(saved)
++            }
++            Ok(None) => None,
++            Err(err) => {
++                log::warn!("Ignoring {}: {err:#}", config::SAVED_DEFAULT_PATH);
++                None
++            }
++        };
++    let (default_sched, default_mode) = config::boot_default(&config, saved_default.as_ref());
++
+     // register dbus interface
+     let connection = Connection::system().await?;
+     connection
+         .object_server()
+         .at(
+             "/org/scx/Loader",
+-            ScxLoader::new(config.clone(), channel.clone()),
++            ScxLoader::new(config.clone(), saved_default.as_ref(), channel.clone()),
+         )
+         .await?;
+ 
+     connection.request_name("org.scx.Loader").await?;
+ 
+-    // if user set default scheduler, then start it
+-    if let Some(default_sched) = &config.default_sched {
++    // if a default scheduler is set, then start it
++    if let Some(default_sched) = &default_sched {
+         log::info!("Starting default scheduler: {default_sched:?}");
+ 
+-        let default_mode = config.default_mode.unwrap_or(SchedMode::Auto);
+-
+         let loader_client = LoaderClientProxy::new(&connection).await?;
+         loader_client
+             .switch_scheduler_by_name(default_sched, default_mode)
+diff --git a/services/scx_loader.service b/services/scx_loader.service
+index baa3036..96bd449 100644
+--- a/services/scx_loader.service
++++ b/services/scx_loader.service
+@@ -6,6 +6,7 @@ Type=dbus
+ BusName=org.scx.Loader
+ ExecStart=/usr/bin/scx_loader
+ KillSignal=SIGINT
++StateDirectory=scx_loader
+ ProtectSystem=full
+ PrivateTmp=disconnected
+ PrivateMounts=true
+-- 
+2.56.1
+

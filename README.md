@@ -40,10 +40,16 @@ of its settings closed the gap.
 scx_loader answers on the system bus (`org.scx.Loader`), so a desktop can switch
 schedulers and modes; polkit asks for the administrator password and keeps the
 authorization for a few minutes. A switch lasts until the next boot, which
-starts `default_sched` again.
+starts the boot default again; `SetDefaultScheduler(name, mode)` makes a
+choice the boot default (an empty name for none), kept in
+`/var/lib/scx_loader/default.toml`, and `ResetDefaultScheduler` goes back to
+the configuration's. That method comes from a patch here, kept in
+`pkgbuild/scx-loader-*.patch`.
 
-To change it for good, write `/etc/scx_loader.toml`, which replaces the vendor
-file, and restart `scx_loader.service`:
+To change it for good without the desktop, write `/etc/scx_loader.toml`, which
+replaces the vendor file, and restart `scx_loader.service`. A default saved from
+the desktop takes precedence over any config file until `ResetDefaultScheduler`
+(or the removal of `/var/lib/scx_loader/default.toml`):
 
 ```toml
 default_sched = "scx_lavd"
@@ -60,8 +66,9 @@ Installing enables `scx_loader.service` and starts it. `scx.service`, which
 older versions of this package and Manjaro's `scx-scheds` used, is disabled
 first, since only one scheduler can be loaded. Where it is enabled and
 `/etc/default/scx` names another scheduler or flags, the administrator's
-choice, it stays and scx_loader is not enabled. Later upgrades restart the
-running scheduler in its mode, so the new binary runs without a reboot.
+choice, it stays and scx_loader is not enabled. Later upgrades restart
+scx_loader, so the new binaries run without a reboot; it starts the boot
+default again.
 
 pacman honors `replaces` only from a repository listed before the one holding
 the replaced package, so this package goes to `biglinux-priority`.
@@ -89,4 +96,4 @@ the upstream main branch for submission:
 To update scx: rebase the branch onto the new upstream tag, regenerate the
 patches with `git format-patch`, then update `pkgver`, `source` and
 `sha256sums` (`makepkg -g`). To update scx_loader, change `_loaderver` and its
-checksum.
+checksum, and rebase `scx-loader-*.patch` onto the new tag.

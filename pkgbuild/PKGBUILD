@@ -5,7 +5,7 @@ pkgname=scx-scheds-biglinux
 _gitname=scx
 pkgver=1.1.5
 _loaderver=1.2.0
-pkgrel=4
+pkgrel=5
 pkgdesc='BigLinux CPU scheduler: sched_ext schedulers with a patched scx_cosmos, and scx_loader running it'
 url='https://github.com/biglinux/scx-scheds-biglinux'
 arch=('x86_64')
@@ -26,7 +26,8 @@ source=("git+https://github.com/sched-ext/scx#tag=v${pkgver}"
         0002-scx_cosmos-Fix-SMT-contention-check-on-CPUs-without-.patch
         0003-scx_cosmos-Kick-the-CPU-a-last-task-was-enqueued-fro.patch
         0004-scx_cosmos-Count-only-wakeups-in-ops.runnable.patch
-        0005-scx_cosmos-Treat-cores-of-one-type-as-equal-capacity.patch)
+        0005-scx_cosmos-Treat-cores-of-one-type-as-equal-capacity.patch
+        scx-loader-0001-save-the-boot-default-over-D-Bus.patch)
 sha256sums=('dfcf40ab62bb9a5513dafad218a4d0710e135b2933af5672c7ca46f09a4ddf4f'
             'b73886854709d9d07b788cdb8def64db4401093ca0032a658b7df32f2d009d8b'
             '977417d262dc588688153dfd55236eac3c240eb6b09ac7e7826ce79a4e158328'
@@ -34,18 +35,22 @@ sha256sums=('dfcf40ab62bb9a5513dafad218a4d0710e135b2933af5672c7ca46f09a4ddf4f'
             '09975ccd380ce830ba9c246937dfd24a1107e0d9003e16a11334eec921e0eb36'
             '6863b680efbb50b12bcd00781955b99b27aed7ff027127e0938096f778944cb9'
             '1c33374edd5d37e45d787369a0fcb6ae517bd8a1abb2d24e0bf25788281f5f9f'
-            '19c1f18d034e7b4e8efa371b3e0abdde6966327b5d523075535defc6e4e5887d')
+            '19c1f18d034e7b4e8efa371b3e0abdde6966327b5d523075535defc6e4e5887d'
+            '6e5d6469016adb41b37dca2df0982c2bea9a80c3916a5b33de7311b2275a3d53')
 
 prepare() {
     cd $_gitname
 
     local patch
-    for patch in "$srcdir"/*.patch; do
+    for patch in "$srcdir"/0*.patch; do
         patch -Np1 -i "$patch"
     done
-
     cargo fetch --locked --target "$(rustc --print host-tuple)"
+
     cd "$srcdir/scx-loader"
+    for patch in "$srcdir"/scx-loader-*.patch; do
+        patch -Np1 -i "$patch"
+    done
     cargo fetch --locked --target "$(rustc --print host-tuple)"
 }
 
@@ -67,6 +72,11 @@ build() {
         --exclude scx_arena_libarena_selftests
     cd "$srcdir/scx-loader"
     cargo build --release --frozen --all-features --workspace
+}
+
+check() {
+    cd "$srcdir/scx-loader"
+    cargo test --frozen -p scx_loader
 }
 
 package() {
