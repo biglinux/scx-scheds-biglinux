@@ -1,0 +1,35 @@
+From 23c51b24d15adb2977f5397304f44a5a21b05157 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Gon=C3=A7alves?= <bigbruno@gmail.com>
+Date: Sat, 5 Dec 2026 23:02:39 -0300
+Subject: [PATCH 3/5] scx_cosmos: Kick the CPU a last task was enqueued from
+
+A task enqueued with SCX_ENQ_LAST goes to the shared DSQ and its CPU had
+nothing left to run, but only an idle kick was sent, which does nothing
+for a CPU that is not idle yet. Kick it unconditionally so it dispatches
+the task again instead of idling.
+---
+ scheds/rust/scx_cosmos/src/bpf/main.bpf.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/scheds/rust/scx_cosmos/src/bpf/main.bpf.c b/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
+index e55ac66ab..3ae90b052 100644
+--- a/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
+@@ -1530,7 +1530,13 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
+ 	scx_bpf_dsq_insert_vtime(p, shared_dsq(prev_cpu),
+ 				 task_slice(p), task_dl(p, tctx), enq_flags);
+ 
+-	if (task_needs_shared_dsq_kick(p, enq_flags))
++	/*
++	 * A task sent back after being the last one on its CPU leaves that
++	 * CPU idle unless it gets a full dispatch cycle.
++	 */
++	if (enq_flags & SCX_ENQ_LAST)
++		scx_bpf_kick_cpu(prev_cpu, 0);
++	else if (task_needs_shared_dsq_kick(p, enq_flags))
+ 		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
+ 
+ 	/*
+-- 
+2.56.1
+
