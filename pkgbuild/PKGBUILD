@@ -4,7 +4,7 @@
 pkgname=scx-scheds-biglinux
 _gitname=scx
 pkgver=1.1.5
-pkgrel=2
+pkgrel=3
 pkgdesc='sched_ext schedulers and tools, with BigLinux patches to scx_cosmos'
 url='https://github.com/biglinux/scx-scheds-biglinux'
 arch=('x86_64')
@@ -12,7 +12,7 @@ backup=('etc/default/scx')
 license=('GPL-2.0-only')
 depends=('bash' 'bpf' 'libgcc' 'glibc' 'jq' 'libbpf' 'libelf' 'protobuf' 'zlib')
 makedepends=('clang' 'git' 'llvm' 'llvm-libs' 'python' 'rust')
-optdepends=('polkit: run scxcli and scxtui actions as a non-root user')
+optdepends=('polkit: run scxcli actions as a non-root user')
 provides=("scx-scheds=${pkgver}")
 conflicts=('scx-scheds')
 replaces=('scx-scheds')
@@ -67,8 +67,10 @@ package() {
     find target/release \
         -maxdepth 1 -type f -executable ! -name '*.so' \
         -exec install -Dm755 -t "$pkgdir/usr/bin/" {} +
+    # scx-tools 1.1, still in Manjaro stable, installs its own scxtui.
+    rm "$pkgdir/usr/bin/scxtui"
 
-    # Data files scxcli and scxtui need (same set as 'xtask install')
+    # Data files scxcli needs (same set as 'xtask install')
     install -Dm644 services/scx.service -t "$pkgdir/usr/lib/systemd/system/"
     install -Dm644 services/scx "$pkgdir/etc/default/scx"
     install -Dm644 services/catalog.json -t "$pkgdir/usr/share/scx/"

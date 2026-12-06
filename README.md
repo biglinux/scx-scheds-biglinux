@@ -3,7 +3,9 @@
 The [sched_ext](https://docs.kernel.org/scheduler/sched-ext.html) schedulers
 and tools from [sched-ext/scx](https://github.com/sched-ext/scx), built as
 Arch Linux builds `scx-scheds`, with patches to `scx_cosmos`, the scheduler
-BigLinux starts through scx_loader (`scx-tools`). It replaces the `scx-scheds` package.
+BigLinux starts through scx_loader (`scx-tools`). It replaces the `scx-scheds`
+package and leaves `scxtui` out, since `scx-tools` 1.1, still in Manjaro stable,
+installs its own; with `scx-tools` 1.2 no package installs `scxtui`.
 
 The patches in `pkgbuild/` come from the `dev-bigbruno` branch of
 [biglinux/scx](https://github.com/biglinux/scx), where they are kept on top of
