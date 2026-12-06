@@ -4,7 +4,7 @@
 pkgname=scx-scheds-biglinux
 _gitname=scx
 pkgver=1.1.5
-pkgrel=1
+pkgrel=2
 pkgdesc='sched_ext schedulers and tools, with BigLinux patches to scx_cosmos'
 url='https://github.com/biglinux/scx-scheds-biglinux'
 arch=('x86_64')

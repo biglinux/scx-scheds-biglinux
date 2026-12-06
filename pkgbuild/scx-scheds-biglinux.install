@@ -1,3 +1,17 @@
+# A running scheduler keeps the binary it was started from: restart it so the
+# patched one runs without a reboot. scx_loader restarts the one it last
+# started, in the same mode, so a switch made from the desktop survives; it is
+# asked only while it runs, since the call would otherwise start it.
+restart_schedulers() {
+    systemctl try-restart scx.service
+    local current
+    if systemctl is-active --quiet scx_loader.service &&
+        current=$(busctl --auto-start=no get-property org.scx.Loader /org/scx/Loader org.scx.Loader CurrentScheduler) &&
+        [ -n "$current" ] && [ "$current" != 's "unknown"' ]; then
+        busctl --auto-start=no call org.scx.Loader /org/scx/Loader org.scx.Loader RestartScheduler
+    fi
+}
+
 post_install() {
     # Replacing scx-scheds removes it first, which moves an edited
     # /etc/default/scx (the administrator's scheduler choice) aside as
@@ -7,11 +21,9 @@ post_install() {
         mv "$config" "$config.pacnew"
         mv "$config.pacsave" "$config"
     fi
-    # A running scheduler keeps the binary it was started from: restart it so
-    # the patched one runs without a reboot.
-    systemctl try-restart scx.service
+    restart_schedulers
 }
 
 post_upgrade() {
-    systemctl try-restart scx.service
+    restart_schedulers
 }
