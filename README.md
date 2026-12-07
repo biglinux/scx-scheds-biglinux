@@ -47,7 +47,9 @@ the configuration's. That method comes from a patch here, kept in
 `pkgbuild/scx-loader-*.patch`.
 
 To change it for good without the desktop, write `/etc/scx_loader.toml`, which
-replaces the vendor file, and restart `scx_loader.service`. A default saved from
+replaces the vendor file, and restart `scx_loader.service`. scx_loader reads
+`/etc/scx_loader/config.toml` before it, so where that file exists, edit it
+instead. A default saved from
 the desktop takes precedence over any config file until `ResetDefaultScheduler`
 (or the removal of `/var/lib/scx_loader/default.toml`):
 
