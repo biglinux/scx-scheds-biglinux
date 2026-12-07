@@ -1,0 +1,42 @@
+From b807df244fa75bfc00b79f1f4a849858e1b12091 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bruno=20Gon=C3=A7alves?= <bigbruno@gmail.com>
+Date: Mon, 7 Dec 2026 02:49:53 -0300
+Subject: [PATCH] scx_cosmos: Reset run time when a task re-enters sched_ext
+
+A task that left for another scheduling class (sched_setscheduler() or a
+priority-inheritance boost) kept its storage and could come back runnable
+without the wakeup that resets exec_runtime and burst_ns. It kept a
+deadline penalty and requested the maximum frequency for run time
+accumulated before it left.
+---
+ scheds/rust/scx_cosmos/src/bpf/main.bpf.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/scheds/rust/scx_cosmos/src/bpf/main.bpf.c b/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
+index 54c8743b6..03c4799a2 100644
+--- a/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
++++ b/scheds/rust/scx_cosmos/src/bpf/main.bpf.c
+@@ -1763,7 +1763,20 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
+ 
+ void BPF_STRUCT_OPS(cosmos_enable, struct task_struct *p)
+ {
++	struct task_ctx *tctx;
++
+ 	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++
++	/*
++	 * A task back from another scheduling class keeps its storage and
++	 * may return runnable without the wakeup that resets its run time
++	 * accounting.
++	 */
++	tctx = try_lookup_task_ctx(p);
++	if (tctx) {
++		tctx->exec_runtime = 0;
++		tctx->burst_ns = 0;
++	}
+ }
+ 
+ s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init_task, struct task_struct *p,
+-- 
+2.56.1
+
